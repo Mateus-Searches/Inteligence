@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/samples/*.csv
+data/raw/
+data/*.xlsx
+data/*.csv
+*.sqlite
+*.log
+.pytest_cache/
+dist/
+build/
+*.egg-info/
