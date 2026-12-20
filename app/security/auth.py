@@ -1,0 +1,96 @@
+"""Autenticação da aplicação (login do painel).
+
+Sem dependências externas: hash de senha com PBKDF2 (stdlib) e sessão em cookie
+assinado com HMAC usando a SECRET_KEY. Funciona de forma autônoma no servidor,
+sem Claude nem serviços externos (conforme CLAUDE.md).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import os
+import time
+
+from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.db import get_session
+from app.models import User
+
+COOKIE_NAME = "si_session"
+SESSION_TTL_SECONDS = 60 * 60 * 12  # 12 horas
+_PBKDF2_ITERATIONS = 200_000
+
+
+# --- Hash de senha (somente hash é armazenado) ---------------------------------
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    if not stored:
+        return False
+    try:
+        algo, iters, salt_hex, hash_hex = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iters)
+        )
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+# --- Sessão em cookie assinado -------------------------------------------------
+def _sign(message: str) -> str:
+    key = get_settings().secret_key.encode("utf-8")
+    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def make_session_token(user_id: int) -> str:
+    expires = int(time.time()) + SESSION_TTL_SECONDS
+    message = f"{user_id}.{expires}"
+    return f"{message}.{_sign(message)}"
+
+
+def read_session_token(token: str) -> int | None:
+    try:
+        user_id, expires, signature = token.split(".")
+        message = f"{user_id}.{expires}"
+        if not hmac.compare_digest(signature, _sign(message)):
+            return None
+        if int(expires) < int(time.time()):
+            return None
+        return int(user_id)
+    except Exception:
+        return None
+
+
+# --- Dependências FastAPI ------------------------------------------------------
+def current_user(request: Request, session: Session) -> User | None:
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        return None
+    user_id = read_session_token(token)
+    if not user_id:
+        return None
+    user = session.get(User, user_id)
+    if user and user.is_active:
+        return user
+    return None
+
+
+def require_user(
+    request: Request, session: Session = Depends(get_session)
+) -> User:
+    user = current_user(request, session)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Não autenticado"
+        )
+    return user
