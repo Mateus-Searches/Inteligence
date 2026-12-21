@@ -55,7 +55,7 @@ class ImportFilter:
 def import_reference(session: Session, *, cnaes_path=None, municipios_path=None) -> dict:
     stats = {"cnaes": 0, "municipios": 0}
     if cnaes_path:
-        existing = {c.code for c in session.scalars(select(Cnae.code))}
+        existing = set(session.scalars(select(Cnae.code)))
         for i, r in enumerate(iter_rows(cnaes_path, layout.CNAES)):
             if r["code"] and r["code"] not in existing:
                 session.add(Cnae(code=r["code"], description=r["description"]))
@@ -63,7 +63,7 @@ def import_reference(session: Session, *, cnaes_path=None, municipios_path=None)
             if i % BATCH == 0:
                 session.flush()
     if municipios_path:
-        existing = {m.code for m in session.scalars(select(Municipality.code))}
+        existing = set(session.scalars(select(Municipality.code)))
         for i, r in enumerate(iter_rows(municipios_path, layout.MUNICIPIOS)):
             if r["code"] and r["code"] not in existing:
                 session.add(Municipality(code=r["code"], name=r["description"]))
