@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     paid_sources_enabled: bool = False  # nenhuma integração paga sem autorização
     monthly_paid_lookup_budget: int = 0
 
+    # --- Google Places API (New) — Seção 3. INERTE sem chave + autorização. ---
+    google_maps_api_key: str = ""
+    google_places_enabled: bool = False
+    google_places_daily_budget: int = 0  # máx. consultas/dia (0 = desligado)
+
     # --- Aplicação ---
     environment: str = "development"
     secret_key: str = "troque-esta-chave-em-producao"

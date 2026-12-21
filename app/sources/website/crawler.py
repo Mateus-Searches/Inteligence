@@ -21,6 +21,22 @@ from app.sources.website.robots import can_fetch, crawl_delay
 
 BLOCK_STATUSES = {401, 403, 407, 429}
 
+# Marcadores de página de desafio/CAPTCHA (status 200, mas é um muro anti-robô).
+# Detectar e RECUAR — nunca contornar (Seção 4).
+CHALLENGE_MARKERS = (
+    "g-recaptcha", "recaptcha/api.js", "grecaptcha.", "www.google.com/recaptcha",
+    "hcaptcha.com", "h-captcha", "cf-challenge", "challenge-platform",
+    "/cdn-cgi/challenge", "turnstile", "px-captcha", "datadome",
+    "unusual traffic", "are you a robot", "verify you are human",
+    "não sou um robô", "verifique que você é humano", "acesso negado",
+)
+
+
+def looks_like_challenge(html: str) -> bool:
+    """Heurística: a página é um desafio/CAPTCHA em vez de conteúdo real."""
+    low = html[:30000].lower()
+    return any(m in low for m in CHALLENGE_MARKERS)
+
 
 @dataclass
 class CrawlResult:
@@ -107,6 +123,10 @@ class Crawler:
         if status >= 400:
             self._failures[host] = self._failures.get(host, 0) + 1
             return None, f"http:{status}"
+        if looks_like_challenge(text):
+            # Muro de CAPTCHA/desafio: desiste do host e registra (não contorna).
+            self._failures[host] = self.max_failures
+            return None, "bloqueado:captcha"
         return (final_url, text), None
 
     def crawl(self, domain: str) -> CrawlResult:

@@ -189,19 +189,37 @@ def exportar(
     municipio: str | None = None,
     cnae: str | None = None,
     min_confianca: float = 0.0,
+    min_comercial: float = 0.0,
     somente_contato: bool = True,
+    com_site: bool = False,
+    com_whatsapp: bool = False,
+    com_email: bool = False,
+    capital_min: float | None = None,
+    capital_max: float | None = None,
     formato: str = "xlsx",
+    layout: str = "padrao",
 ):
-    fmt = "csv" if formato.lower() == "csv" else "xlsx"
+    fmt = formato.lower()
+    if fmt not in ("xlsx", "csv", "json"):
+        fmt = "xlsx"
+    if layout not in ("padrao", "bitrix", "unichat"):
+        layout = "padrao"
     data, media, n = export_bytes(
         session,
         fmt=fmt,
+        layout=layout,
         uf=uf or None,
         municipio=municipio or None,
         cnae_prefix=cnae or None,
         min_confidence=min_confianca,
+        min_commercial=min_comercial,
         only_active=True,
         only_with_contact=somente_contato,
+        com_site=com_site,
+        com_whatsapp=com_whatsapp,
+        com_email=com_email,
+        capital_min=capital_min,
+        capital_max=capital_max,
         max_rows=MAX_EXPORT_ROWS,
     )
     partes = [
@@ -212,25 +230,26 @@ def exportar(
     base = "leads_" + ("_".join(partes) if partes else "base")
     fname = re.sub(r"[^A-Za-z0-9_.-]", "", base) + f".{fmt}"
     try:
+        filtros = {
+            "uf": uf, "municipio": municipio, "cnae": cnae,
+            "min_confianca": min_confianca, "min_comercial": min_comercial,
+            "somente_contato": somente_contato, "com_site": com_site,
+            "com_whatsapp": com_whatsapp, "com_email": com_email,
+            "capital_min": capital_min, "capital_max": capital_max,
+            "formato": fmt, "layout": layout,
+        }
         session.add(
             AuditLog(
                 actor=user.email,
                 action="export_download",
-                detail={
-                    "uf": uf, "municipio": municipio, "cnae": cnae,
-                    "min_confianca": min_confianca,
-                    "somente_contato": somente_contato, "formato": fmt, "linhas": n,
-                },
+                detail={**filtros, "linhas": n},
                 created_at=dt.datetime.now(dt.timezone.utc),
             )
         )
         session.add(
             Export(
                 format=fmt,
-                filters={
-                    "uf": uf, "municipio": municipio, "cnae": cnae,
-                    "min_confianca": min_confianca, "somente_contato": somente_contato,
-                },
+                filters=filtros,
                 min_confidence=min_confianca,
                 row_count=n,
                 created_by=user.id,
@@ -342,6 +361,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="wrap">
     <h2>Visão geral dos dados</h2>
     <div class="cards" id="totais"><div class="c"><div class="k">Carregando…</div></div></div>
+    <div class="cards" id="kpi2" style="margin-top:14px"></div>
 
     <h2>Dados importados da Receita Federal</h2>
     <div class="grid2">
@@ -371,14 +391,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <div><label>Estado (UF)</label><select id="f-uf"><option value="">Todos</option></select></div>
         <div><label>Cidade</label><select id="f-mun"><option value="">Todas</option></select></div>
         <div><label>Segmento (CNAE)</label><select id="f-cnae"><option value="">Todos</option></select></div>
+        <div><label>Capital mínimo (R$)</label><input type="text" id="f-capital" placeholder="ex: 100000"></div>
         <div><label>Qualidade mínima</label><select id="f-conf">
           <option value="0">Todas</option>
           <option value="45">Necessita validação +</option>
           <option value="65">Moderada +</option>
           <option value="80" selected>Alta +</option>
           <option value="90">Muito alta</option></select></div>
-        <div><label>Formato</label><select id="f-fmt"><option value="xlsx">Excel</option><option value="csv">CSV</option></select></div>
+        <div><label>Formato</label><select id="f-fmt"><option value="xlsx">Excel</option><option value="csv">CSV</option><option value="json">JSON</option></select></div>
+        <div><label>Layout</label><select id="f-layout"><option value="padrao">Padrão</option><option value="bitrix">Bitrix24</option><option value="unichat">Unichat</option></select></div>
         <div class="chk"><label><input type="checkbox" id="f-contato" checked> Somente com contato</label></div>
+        <div class="chk"><label><input type="checkbox" id="f-site"> Somente com site</label></div>
         <div><button id="f-baixar">Baixar</button></div>
       </div>
       <div class="muted" style="margin-top:12px">Vem sempre ordenado do <b>mais qualificado para o menos</b> (confiança e potencial). Máx. 50 mil linhas por download — refine os filtros para recortes muito grandes.</div>
@@ -456,6 +479,13 @@ async function load(){
     `<div class="c"><div class="k">Enriquecimento</div><div class="v">${en.pct_com_contato}%</div>
      <div class="s">${fmt(en.estab_com_contato)} estab. com contato</div></div>`);
 
+  document.getElementById('kpi2').innerHTML = [
+    ['Com WhatsApp', en.com_whatsapp, 'canais WhatsApp'],
+    ['Com site', en.com_site, 'domínios identificados'],
+    ['Alta confiança', en.alta_confianca, 'score ≥ 80'],
+    ['Alto potencial', en.alto_potencial, 'comercial ≥ 70'],
+  ].map(([k,v,sub])=>`<div class="c"><div class="k">${k}</div><div class="v">${fmt(v)}</div><div class="s">${sub}</div></div>`).join('');
+
   const ex = await (await fetch('/exports')).json();
   const el = document.getElementById('exports');
   if(!ex.arquivos||!ex.arquivos.length){el.innerHTML='<div class="muted">Nenhuma exportação gerada ainda.</div>';}
@@ -485,9 +515,12 @@ document.getElementById('f-baixar').addEventListener('click', ()=>{
   const uf=document.getElementById('f-uf').value; if(uf)p.set('uf',uf);
   const mun=document.getElementById('f-mun').value; if(mun)p.set('municipio',mun);
   const cnae=document.getElementById('f-cnae').value; if(cnae)p.set('cnae',cnae);
+  const cap=(document.getElementById('f-capital').value||'').replace(/[^0-9]/g,''); if(cap)p.set('capital_min',cap);
   p.set('min_confianca',document.getElementById('f-conf').value);
   p.set('somente_contato',document.getElementById('f-contato').checked);
+  p.set('com_site',document.getElementById('f-site').checked);
   p.set('formato',document.getElementById('f-fmt').value);
+  p.set('layout',document.getElementById('f-layout').value);
   window.location = '/api/exportar?'+p.toString();
 });
 loadOpcoes('').catch(()=>{});

@@ -34,6 +34,14 @@ DESCRIPTORS: list[SourceDescriptor] = [
         legal_basis="validação técnica de domínio",
     ),
     SourceDescriptor(
+        key="google_places", name="Google Places API (New)", kind="api_licenciada",
+        priority=35, reliability=0.85, cost_per_lookup=0.017,
+        requires_authorization=True, enabled=False,
+        storage_policy="separar campos armazenáveis dos apenas exibíveis (termos Google)",
+        reuse_policy="conforme Google Maps Platform ToS; não tornar dependência obrigatória",
+        legal_basis="API oficial licenciada", notes="Inerte até chave + autorização.",
+    ),
+    SourceDescriptor(
         key="search_api", name="API de busca autorizada (Bing/Brave/etc.)", kind="busca",
         priority=40, reliability=0.6, requires_authorization=True, enabled=False,
         reuse_policy="conforme contrato do provedor",

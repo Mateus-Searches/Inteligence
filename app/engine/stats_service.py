@@ -20,6 +20,7 @@ from app.models import (
     Score,
     Source,
 )
+from app.models.enums import ContactKind
 
 
 def _val(x):
@@ -57,6 +58,27 @@ def build_stats(session: Session) -> dict:
         ).all()
     ]
     dominios_no_ar = _count(session, Domain, Domain.website_up.is_(True))
+    com_whatsapp = int(
+        session.scalar(
+            select(func.count(func.distinct(Contact.establishment_id)))
+            .where(Contact.kind == ContactKind.whatsapp)
+        ) or 0
+    )
+    com_email_enriquecido = int(
+        session.scalar(
+            select(func.count(func.distinct(Contact.establishment_id)))
+            .where(Contact.kind == ContactKind.email)
+        ) or 0
+    )
+    com_site = int(
+        session.scalar(select(func.count(func.distinct(Domain.establishment_id)))) or 0
+    )
+    alta_confianca = _count(
+        session, Score, Score.is_current.is_(True), Score.confidence >= 80
+    )
+    alto_potencial = _count(
+        session, Score, Score.is_current.is_(True), Score.commercial >= 70
+    )
 
     # --- Qualidade (contatos originais da Receita e faixas de confiança) ---
     rf_telefone = _count(
@@ -166,6 +188,11 @@ def build_stats(session: Session) -> dict:
             "pct_com_contato": pct_com_contato,
             "canais": canais,
             "dominios_no_ar": dominios_no_ar,
+            "com_whatsapp": com_whatsapp,
+            "com_email": com_email_enriquecido,
+            "com_site": com_site,
+            "alta_confianca": alta_confianca,
+            "alto_potencial": alto_potencial,
         },
         "qualidade": {
             "rf_telefone": rf_telefone,
