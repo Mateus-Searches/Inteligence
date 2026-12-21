@@ -31,9 +31,15 @@ def main() -> None:
     ap.add_argument("--dir", required=True)
     ap.add_argument("--uf", nargs="*", default=[])
     ap.add_argument("--cnae", nargs="*", default=[])
+    ap.add_argument("--municipio", nargs="*", default=[],
+                    help="códigos RF de município (opcional); restringe o recorte")
     a = ap.parse_args()
     d = a.dir
-    flt = imp.ImportFilter(ufs={u.upper() for u in a.uf}, cnae_prefixes=tuple(a.cnae))
+    flt = imp.ImportFilter(
+        ufs={u.upper() for u in a.uf},
+        cnae_prefixes=tuple(a.cnae),
+        municipio_codes={m for m in a.municipio},
+    )
 
     with session_scope() as s:
         seed_sources(s)
