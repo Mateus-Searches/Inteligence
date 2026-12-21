@@ -2,17 +2,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_session
 from app.engine.stats_service import build_stats
-from app.models import AuditLog, User
+from app.exports.leads_export import export_bytes
+from app.models import AuditLog, Cnae, Establishment, Export, User
 from app.security.auth import current_user, hash_password, require_user, verify_password
+
+MAX_EXPORT_ROWS = 50000
 
 router = APIRouter()
 
@@ -120,6 +131,121 @@ def exports_download(
     return FileResponse(path, filename=safe, media_type="application/octet-stream")
 
 
+# --- Montador de download (cidade/região/segmento, mais qualificados primeiro) --
+@router.get("/api/export/opcoes")
+def export_opcoes(
+    uf: str | None = None,
+    _: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> JSONResponse:
+    ufs = [
+        {"uf": u, "total": int(n)}
+        for u, n in session.execute(
+            select(Establishment.uf, func.count())
+            .where(Establishment.is_active.is_(True))
+            .group_by(Establishment.uf)
+            .order_by(func.count().desc())
+        ).all()
+        if u
+    ]
+    muni_q = select(Establishment.municipio_nome, func.count()).where(
+        Establishment.is_active.is_(True)
+    )
+    seg_q = select(Establishment.cnae_principal, func.count()).where(
+        Establishment.is_active.is_(True)
+    )
+    if uf:
+        muni_q = muni_q.where(Establishment.uf == uf.upper())
+        seg_q = seg_q.where(Establishment.uf == uf.upper())
+    municipios = [
+        {"municipio": m, "total": int(n)}
+        for m, n in session.execute(
+            muni_q.group_by(Establishment.municipio_nome)
+            .order_by(func.count().desc())
+            .limit(400)
+        ).all()
+        if m
+    ]
+    segmentos = []
+    for code, n in session.execute(
+        seg_q.group_by(Establishment.cnae_principal)
+        .order_by(func.count().desc())
+        .limit(40)
+    ).all():
+        if not code:
+            continue
+        c = session.get(Cnae, code)
+        segmentos.append(
+            {"cnae": code, "descricao": c.description if c else "", "total": int(n)}
+        )
+    return JSONResponse({"ufs": ufs, "municipios": municipios, "segmentos": segmentos})
+
+
+@router.get("/api/exportar")
+def exportar(
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+    uf: str | None = None,
+    municipio: str | None = None,
+    cnae: str | None = None,
+    min_confianca: float = 0.0,
+    somente_contato: bool = True,
+    formato: str = "xlsx",
+):
+    fmt = "csv" if formato.lower() == "csv" else "xlsx"
+    data, media, n = export_bytes(
+        session,
+        fmt=fmt,
+        uf=uf or None,
+        municipio=municipio or None,
+        cnae_prefix=cnae or None,
+        min_confidence=min_confianca,
+        only_active=True,
+        only_with_contact=somente_contato,
+        max_rows=MAX_EXPORT_ROWS,
+    )
+    partes = [
+        p
+        for p in [(uf or ""), (municipio or "").replace(" ", "_"), (cnae or "")]
+        if p
+    ]
+    base = "leads_" + ("_".join(partes) if partes else "base")
+    fname = re.sub(r"[^A-Za-z0-9_.-]", "", base) + f".{fmt}"
+    try:
+        session.add(
+            AuditLog(
+                actor=user.email,
+                action="export_download",
+                detail={
+                    "uf": uf, "municipio": municipio, "cnae": cnae,
+                    "min_confianca": min_confianca,
+                    "somente_contato": somente_contato, "formato": fmt, "linhas": n,
+                },
+                created_at=dt.datetime.now(dt.timezone.utc),
+            )
+        )
+        session.add(
+            Export(
+                format=fmt,
+                filters={
+                    "uf": uf, "municipio": municipio, "cnae": cnae,
+                    "min_confianca": min_confianca, "somente_contato": somente_contato,
+                },
+                min_confidence=min_confianca,
+                row_count=n,
+                created_by=user.id,
+            )
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+    return Response(
+        content=data,
+        media_type=media,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 # --- Troca de senha ------------------------------------------------------------
 class TrocaSenha(BaseModel):
     senha_atual: str
@@ -199,6 +325,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   .form-inline input{padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:14px}
   .form-inline button{padding:10px 16px;border:0;border-radius:9px;background:var(--brand);color:#fff;font-weight:700;cursor:pointer}
   .msg{font-size:13px;margin-top:10px}
+  .filtros{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end}
+  .filtros label{font-size:12px;font-weight:700;color:var(--soft);display:block;margin-bottom:4px}
+  .filtros select,.filtros input[type=text]{padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:14px;background:#fff;max-width:280px}
+  .filtros .chk{align-self:center;font-size:13px;color:var(--soft)}
+  .filtros button{padding:10px 20px;border:0;border-radius:9px;background:var(--brand);color:#fff;font-weight:700;cursor:pointer}
+  .filtros button:hover{background:var(--brandink)}
   @media(max-width:900px){.cards{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
 </style></head><body>
   <div class="bar"><div class="in">
@@ -233,7 +365,26 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="panel"><h3>Top segmentos (CNAE)</h3><div class="body" id="cnae">…</div></div>
     </div>
 
-    <h2>Exportações / downloads</h2>
+    <h2>Baixar base (cidade, região, segmento)</h2>
+    <div class="panel"><div class="body">
+      <div class="filtros">
+        <div><label>Estado (UF)</label><select id="f-uf"><option value="">Todos</option></select></div>
+        <div><label>Cidade</label><select id="f-mun"><option value="">Todas</option></select></div>
+        <div><label>Segmento (CNAE)</label><select id="f-cnae"><option value="">Todos</option></select></div>
+        <div><label>Qualidade mínima</label><select id="f-conf">
+          <option value="0">Todas</option>
+          <option value="45">Necessita validação +</option>
+          <option value="65">Moderada +</option>
+          <option value="80" selected>Alta +</option>
+          <option value="90">Muito alta</option></select></div>
+        <div><label>Formato</label><select id="f-fmt"><option value="xlsx">Excel</option><option value="csv">CSV</option></select></div>
+        <div class="chk"><label><input type="checkbox" id="f-contato" checked> Somente com contato</label></div>
+        <div><button id="f-baixar">Baixar</button></div>
+      </div>
+      <div class="muted" style="margin-top:12px">Vem sempre ordenado do <b>mais qualificado para o menos</b> (confiança e potencial). Máx. 50 mil linhas por download — refine os filtros para recortes muito grandes.</div>
+    </div></div>
+
+    <h2>Exportações já geradas</h2>
     <div class="panel"><div class="body" id="exports">…</div></div>
 
     <h2>Minha conta</h2>
@@ -314,6 +465,32 @@ async function load(){
     {t:'',k:'nome',f:v=>`<a class="dl" href="/exports/${encodeURIComponent(v)}">Baixar</a>`}]); }
 }
 load().catch(e=>{document.getElementById('totais').innerHTML='<div class="c"><div class="k">Erro ao carregar</div><div class="s">'+e+'</div></div>';});
+
+// ---- Montador de download ----
+async function loadOpcoes(uf){
+  const q = uf ? ('?uf='+encodeURIComponent(uf)) : '';
+  const o = await (await fetch('/api/export/opcoes'+q)).json();
+  if(!uf){
+    document.getElementById('f-uf').innerHTML='<option value="">Todos os estados</option>'+
+      (o.ufs||[]).map(u=>`<option value="${u.uf}">${u.uf} (${fmt(u.total)})</option>`).join('');
+  }
+  document.getElementById('f-mun').innerHTML='<option value="">Todas as cidades</option>'+
+    (o.municipios||[]).map(m=>`<option value="${m.municipio}">${m.municipio} (${fmt(m.total)})</option>`).join('');
+  document.getElementById('f-cnae').innerHTML='<option value="">Todos os segmentos</option>'+
+    (o.segmentos||[]).map(s=>`<option value="${s.cnae}">${s.cnae} — ${s.descricao} (${fmt(s.total)})</option>`).join('');
+}
+document.getElementById('f-uf').addEventListener('change', e=>loadOpcoes(e.target.value));
+document.getElementById('f-baixar').addEventListener('click', ()=>{
+  const p=new URLSearchParams();
+  const uf=document.getElementById('f-uf').value; if(uf)p.set('uf',uf);
+  const mun=document.getElementById('f-mun').value; if(mun)p.set('municipio',mun);
+  const cnae=document.getElementById('f-cnae').value; if(cnae)p.set('cnae',cnae);
+  p.set('min_confianca',document.getElementById('f-conf').value);
+  p.set('somente_contato',document.getElementById('f-contato').checked);
+  p.set('formato',document.getElementById('f-fmt').value);
+  window.location = '/api/exportar?'+p.toString();
+});
+loadOpcoes('').catch(()=>{});
 
 document.getElementById('pwform').addEventListener('submit', async (e)=>{
   e.preventDefault();

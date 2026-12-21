@@ -7,6 +7,7 @@ quantidade pedida.
 from __future__ import annotations
 
 import csv as _csv
+import io
 from pathlib import Path
 
 from sqlalchemy import select
@@ -49,18 +50,32 @@ def _best_contacts(session: Session, est_id: int, suppressed: set[str]) -> dict:
     }
 
 
-def collect_rows(session: Session, *, uf=None, cnae_prefix=None,
-                 min_confidence=0.0, only_active=True) -> list[dict]:
+def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
+                 min_confidence=0.0, only_active=True, only_with_contact=False,
+                 max_rows=None) -> list[dict]:
     suppressed = _suppressed_values(session)
     q = (select(Establishment, Score)
          .join(Score, (Score.establishment_id == Establishment.id) & (Score.is_current.is_(True))))
     if uf:
         q = q.where(Establishment.uf == uf.upper())
+    if municipio:
+        q = q.where(Establishment.municipio_nome == municipio.upper())
     if cnae_prefix:
         q = q.where(Establishment.cnae_principal.like(f"{cnae_prefix}%"))
     if only_active:
         q = q.where(Establishment.is_active.is_(True))
-    q = q.where(Score.confidence >= min_confidence).order_by(Score.confidence.desc())
+    if only_with_contact:
+        q = q.where(
+            select(Contact.id)
+            .where(Contact.establishment_id == Establishment.id,
+                   Contact.is_suppressed.is_(False))
+            .exists()
+        )
+    # Ordena do mais qualificado para o menos (confiança, depois potencial comercial).
+    q = (q.where(Score.confidence >= min_confidence)
+          .order_by(Score.confidence.desc(), Score.commercial.desc()))
+    if max_rows:
+        q = q.limit(max_rows)
 
     out: list[dict] = []
     for est, sc in session.execute(q).all():
@@ -102,3 +117,30 @@ def export_leads(session: Session, path: str | Path, *, fmt: str = "xlsx", **fil
     else:
         raise ValueError(f"formato não suportado: {fmt}")
     return len(rows)
+
+
+def export_bytes(session: Session, *, fmt: str = "xlsx", **filters) -> tuple[bytes, str, int]:
+    """Gera o arquivo em memória. Retorna (conteúdo, media_type, nº de linhas)."""
+    rows = collect_rows(session, **filters)
+    if fmt == "csv":
+        buf = io.StringIO()
+        w = _csv.DictWriter(buf, fieldnames=COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+        return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", len(rows)
+    if fmt == "xlsx":
+        from openpyxl import Workbook
+
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet("Leads")
+        ws.append(COLUMNS)
+        for r in rows:
+            ws.append([r[c] for c in COLUMNS])
+        b = io.BytesIO()
+        wb.save(b)
+        return (
+            b.getvalue(),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            len(rows),
+        )
+    raise ValueError(f"formato não suportado: {fmt}")
