@@ -14,6 +14,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.engine.commercial_intel import commercial_summary, data_quality
 from app.models import Company, Contact, Domain, Establishment, Score, Suppression
 from app.models.enums import ContactKind
 
@@ -22,7 +23,8 @@ COLUMNS = [
     "data_abertura", "cidade", "uf", "bairro",
     "telefone_prioritario", "telefone_alternativo", "whatsapp", "email", "site",
     "canal_prioritario", "departamento", "score_confianca", "banda_confianca",
-    "score_comercial", "situacao", "ultima_validacao",
+    "score_comercial", "qualidade_cadastral", "situacao", "ultima_validacao",
+    "resumo_comercial",
 ]
 
 # Layouts para CRMs: lista de (cabeçalho, chave de origem em COLUMNS).
@@ -33,7 +35,7 @@ LAYOUTS = {
         ("PHONE_WORK", "telefone_prioritario"), ("PHONE_MOBILE", "whatsapp"),
         ("EMAIL_WORK", "email"), ("WEB", "site"),
         ("ADDRESS_CITY", "cidade"), ("ADDRESS_PROVINCE", "uf"),
-        ("UF_CRM_CNPJ", "cnpj"), ("COMMENTS", "banda_confianca"),
+        ("UF_CRM_CNPJ", "cnpj"), ("COMMENTS", "resumo_comercial"),
     ],
     "unichat": [
         ("nome", "nome_fantasia"), ("empresa", "razao_social"),
@@ -47,12 +49,15 @@ def _suppressed_values(session: Session) -> set[str]:
     return set(session.scalars(select(Suppression.value_normalized)))
 
 
-def _canonical_domain(session: Session, est_id: int) -> str:
+def _domain_info(session: Session, est_id: int) -> tuple[str, bool | None, bool | None]:
     rows = session.scalars(
         select(Domain).where(Domain.establishment_id == est_id)
         .order_by(Domain.is_canonical.desc())
     ).all()
-    return rows[0].domain if rows else ""
+    if not rows:
+        return "", None, None
+    d = rows[0]
+    return d.domain, d.has_https, d.website_up
 
 
 def _best_contacts(session: Session, est_id: int, suppressed: set[str]) -> dict:
@@ -125,6 +130,17 @@ def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
     out: list[dict] = []
     for est, sc, comp in session.execute(q).all():
         c = _best_contacts(session, est.id, suppressed)
+        site, https, _up = _domain_info(session, est.id)
+        has_phone = bool(c["telefone_prioritario"])
+        has_whatsapp = bool(c["whatsapp"])
+        has_email = bool(c["email"])
+        dq, _bd = data_quality(
+            est, comp, has_phone=has_phone, has_email=has_email, has_site=bool(site)
+        )
+        resumo = commercial_summary(
+            est, comp, has_site=bool(site), https=https,
+            has_phone=has_phone, has_whatsapp=has_whatsapp, has_email=has_email,
+        )
         out.append({
             "cnpj": est.cnpj,
             "razao_social": comp.razao_social if comp else "",
@@ -136,12 +152,14 @@ def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
             "cidade": est.municipio_nome or "",
             "uf": est.uf or "", "bairro": est.bairro or "",
             **c,
-            "site": _canonical_domain(session, est.id),
+            "site": site,
             "score_confianca": round(sc.confidence or 0),
             "banda_confianca": sc.confidence_band.value if sc.confidence_band else "",
             "score_comercial": round(sc.commercial or 0),
+            "qualidade_cadastral": dq,
             "situacao": est.situacao.value if est.situacao else "",
             "ultima_validacao": "",
+            "resumo_comercial": resumo,
         })
     return out
 

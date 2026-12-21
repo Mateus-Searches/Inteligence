@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_session
 from app.engine.stats_service import build_stats
-from app.exports.leads_export import export_bytes
+from app.exports.leads_export import collect_rows, export_bytes
 from app.models import AuditLog, Cnae, Establishment, Export, User
 from app.security.auth import current_user, hash_password, require_user, verify_password
 
@@ -129,6 +129,22 @@ def exports_download(
     except Exception:
         session.rollback()
     return FileResponse(path, filename=safe, media_type="application/octet-stream")
+
+
+# --- Amostra dos leads mais qualificados (Seção 10) ----------------------------
+@router.get("/api/leads/amostra")
+def leads_amostra(
+    limit: int = 15,
+    _: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> JSONResponse:
+    rows = collect_rows(session, only_with_contact=True, max_rows=min(limit, 50))
+    campos = [
+        "razao_social", "nome_fantasia", "cidade", "uf", "score_confianca",
+        "score_comercial", "qualidade_cadastral", "site",
+        "telefone_prioritario", "whatsapp", "email", "resumo_comercial",
+    ]
+    return JSONResponse({"leads": [{k: r.get(k) for k in campos} for r in rows]})
 
 
 # --- Montador de download (cidade/região/segmento, mais qualificados primeiro) --
@@ -385,6 +401,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="panel"><h3>Top segmentos (CNAE)</h3><div class="body" id="cnae">…</div></div>
     </div>
 
+    <h2>Leads mais qualificados (amostra)</h2>
+    <div class="panel"><div class="body" id="amostra">…</div></div>
+
     <h2>Baixar base (cidade, região, segmento)</h2>
     <div class="panel"><div class="body">
       <div class="filtros">
@@ -495,6 +514,29 @@ async function load(){
     {t:'',k:'nome',f:v=>`<a class="dl" href="/exports/${encodeURIComponent(v)}">Baixar</a>`}]); }
 }
 load().catch(e=>{document.getElementById('totais').innerHTML='<div class="c"><div class="k">Erro ao carregar</div><div class="s">'+e+'</div></div>';});
+
+// ---- Amostra de leads ----
+(async function(){
+  try{
+    const r = await (await fetch('/api/leads/amostra?limit=15')).json();
+    const el = document.getElementById('amostra');
+    if(!r.leads || !r.leads.length){ el.innerHTML='<div class="muted">Ainda não há leads com contato. Assim que o enriquecimento avançar, os melhores aparecem aqui.</div>'; return; }
+    el.innerHTML = r.leads.map(l=>`
+      <div style="padding:12px 0;border-bottom:1px solid var(--line)">
+        <div style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap">
+          <b>${l.nome_fantasia || l.razao_social || '—'}</b>
+          <span class="muted">${l.cidade||''} ${l.uf||''}</span>
+          <span class="pill">conf ${fmt(l.score_confianca)}</span>
+          <span class="pill">pot ${fmt(l.score_comercial)}</span>
+          <span class="pill">cad ${fmt(l.qualidade_cadastral)}</span>
+        </div>
+        <div style="font-size:13px;color:var(--soft);margin-top:4px">${l.resumo_comercial||''}</div>
+        <div style="font-size:12.5px;color:var(--faint);margin-top:3px">
+          ${[l.telefone_prioritario, l.whatsapp && ('WhatsApp '+l.whatsapp), l.email, l.site].filter(Boolean).join(' · ')}
+        </div>
+      </div>`).join('');
+  }catch(e){ document.getElementById('amostra').innerHTML='<div class="muted">Não foi possível carregar a amostra.</div>'; }
+})();
 
 // ---- Montador de download ----
 async function loadOpcoes(uf){
