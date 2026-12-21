@@ -3,6 +3,10 @@
 Formatos: xlsx, csv e json. Layouts: padrão, Bitrix24 e Unichat. Aplica lista
 de supressão e filtros (região, segmento, capital, qualidade, canais). Ordena
 os mais qualificados primeiro. Não inventa registros para bater uma quantidade.
+
+Desempenho: contatos e domínios são carregados EM LOTE (evita N+1), para que
+exportações grandes não estourem tempo/erro. Robustez: o Excel é blindado contra
+caracteres de controle inválidos; o CSV usa ';' (padrão do Excel pt-BR) + BOM.
 """
 from __future__ import annotations
 
@@ -44,28 +48,19 @@ LAYOUTS = {
     ],
 }
 
+_CHUNK = 5000
+
 
 def _suppressed_values(session: Session) -> set[str]:
     return set(session.scalars(select(Suppression.value_normalized)))
 
 
-def _domain_info(session: Session, est_id: int) -> tuple[str, bool | None, bool | None]:
-    rows = session.scalars(
-        select(Domain).where(Domain.establishment_id == est_id)
-        .order_by(Domain.is_canonical.desc())
-    ).all()
-    if not rows:
-        return "", None, None
-    d = rows[0]
-    return d.domain, d.has_https, d.website_up
-
-
-def _best_contacts(session: Session, est_id: int, suppressed: set[str]) -> dict:
-    rows = session.scalars(
-        select(Contact).where(Contact.establishment_id == est_id,
-                              Contact.is_suppressed.is_(False))
-        .order_by(Contact.channel_category.asc())
-    ).all()
+def _best_from(rows: list, suppressed: set[str]) -> dict:
+    """Melhores contatos a partir de uma lista já carregada (sem consultar o banco)."""
+    rows = sorted(
+        rows,
+        key=lambda c: (c.channel_category.value if c.channel_category else "Z"),
+    )
     phones = [c for c in rows if c.kind == ContactKind.telefone
               and c.value_normalized not in suppressed]
     emails = [c for c in rows if c.kind == ContactKind.email
@@ -80,6 +75,18 @@ def _best_contacts(session: Session, est_id: int, suppressed: set[str]) -> dict:
         "canal_prioritario": best.channel_category.value if best and best.channel_category else "",
         "departamento": best.department_hint if best else "",
     }
+
+
+def _load_in_chunks(session: Session, model, est_ids: list[int]):
+    """Carrega linhas de `model` para os est_ids, em lotes, agrupadas por est."""
+    by: dict[int, list] = {}
+    for i in range(0, len(est_ids), _CHUNK):
+        chunk = est_ids[i:i + _CHUNK]
+        for row in session.scalars(
+            select(model).where(model.establishment_id.in_(chunk))
+        ):
+            by.setdefault(row.establishment_id, []).append(row)
+    return by
 
 
 def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
@@ -127,10 +134,19 @@ def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
     if max_rows:
         q = q.limit(max_rows)
 
+    triples = session.execute(q).all()
+    est_ids = [est.id for est, _sc, _c in triples]
+    contacts_by = _load_in_chunks(session, Contact, est_ids) if est_ids else {}
+    domains_by = _load_in_chunks(session, Domain, est_ids) if est_ids else {}
+
     out: list[dict] = []
-    for est, sc, comp in session.execute(q).all():
-        c = _best_contacts(session, est.id, suppressed)
-        site, https, _up = _domain_info(session, est.id)
+    for est, sc, comp in triples:
+        clist = [c for c in contacts_by.get(est.id, []) if not c.is_suppressed]
+        c = _best_from(clist, suppressed)
+        dlist = sorted(domains_by.get(est.id, []),
+                       key=lambda d: (0 if d.is_canonical else 1))
+        site = dlist[0].domain if dlist else ""
+        https = dlist[0].has_https if dlist else None
         has_phone = bool(c["telefone_prioritario"])
         has_whatsapp = bool(c["whatsapp"])
         has_email = bool(c["email"])
@@ -141,12 +157,18 @@ def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
             est, comp, has_site=bool(site), https=https,
             has_phone=has_phone, has_whatsapp=has_whatsapp, has_email=has_email,
         )
+        cap = ""
+        if comp and comp.capital_social is not None:
+            try:
+                cap = int(round(float(comp.capital_social)))
+            except Exception:
+                cap = ""
         out.append({
             "cnpj": est.cnpj,
             "razao_social": comp.razao_social if comp else "",
             "nome_fantasia": est.nome_fantasia or "",
             "cnae": est.cnae_principal or "",
-            "capital_social": float(comp.capital_social) if comp and comp.capital_social is not None else "",
+            "capital_social": cap,
             "porte": comp.porte or "" if comp else "",
             "data_abertura": est.data_inicio_atividade.isoformat() if est.data_inicio_atividade else "",
             "cidade": est.municipio_nome or "",
@@ -171,27 +193,18 @@ def _apply_layout(rows: list[dict], layout: str) -> tuple[list[str], list[dict]]
     return headers, mapped
 
 
+def _xlsx_clean(v):
+    """Remove caracteres de controle que o Excel/openpyxl rejeitam."""
+    if isinstance(v, str):
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+        return ILLEGAL_CHARACTERS_RE.sub("", v)
+    return v
+
+
 def export_leads(session: Session, path: str | Path, *, fmt: str = "xlsx", **filters) -> int:
-    rows = collect_rows(session, **filters)
-    headers, mapped = _apply_layout(rows, "padrao")
-    path = Path(path)
-    if fmt == "csv":
-        with path.open("w", encoding="utf-8-sig", newline="") as f:
-            w = _csv.DictWriter(f, fieldnames=headers)
-            w.writeheader()
-            w.writerows(mapped)
-    elif fmt == "xlsx":
-        from openpyxl import Workbook
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Leads"
-        ws.append(headers)
-        for r in mapped:
-            ws.append([r[h] for h in headers])
-        wb.save(path)
-    else:
-        raise ValueError(f"formato não suportado: {fmt}")
-    return len(rows)
+    data, _media, n = export_bytes(session, fmt=fmt, **filters)
+    Path(path).write_bytes(data)
+    return n
 
 
 def export_bytes(session: Session, *, fmt: str = "xlsx", layout: str = "padrao",
@@ -204,9 +217,12 @@ def export_bytes(session: Session, *, fmt: str = "xlsx", layout: str = "padrao",
         return data, "application/json; charset=utf-8", len(rows)
     if fmt == "csv":
         buf = io.StringIO()
-        w = _csv.DictWriter(buf, fieldnames=headers)
+        # ';' é o separador que o Excel pt-BR espera; BOM garante acentos corretos.
+        w = _csv.DictWriter(buf, fieldnames=headers, delimiter=";",
+                            quoting=_csv.QUOTE_MINIMAL)
         w.writeheader()
-        w.writerows(mapped)
+        for r in mapped:
+            w.writerow({k: ("" if v is None else v) for k, v in r.items()})
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", len(rows)
     if fmt == "xlsx":
         from openpyxl import Workbook
@@ -215,7 +231,7 @@ def export_bytes(session: Session, *, fmt: str = "xlsx", layout: str = "padrao",
         ws = wb.create_sheet("Leads")
         ws.append(headers)
         for r in mapped:
-            ws.append([r[h] for h in headers])
+            ws.append([_xlsx_clean(r[h]) for h in headers])
         b = io.BytesIO()
         wb.save(b)
         return (
