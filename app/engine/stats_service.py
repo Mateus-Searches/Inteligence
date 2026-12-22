@@ -6,8 +6,40 @@ calculado via SQL agregado (rápido mesmo com centenas de milhares de linhas).
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
+import os
+from pathlib import Path
+
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+
+# Cache do painel: as agregações pesadas (contagens sobre milhões de linhas) são
+# pré-calculadas e servidas instantaneamente. Atualizado por scripts.refresh_stats
+# (agendado) ou sob demanda.
+CACHE_PATH = Path(os.getenv("STATS_CACHE_PATH", "data/stats_cache.json"))
+
+
+def read_cache() -> dict | None:
+    try:
+        if CACHE_PATH.exists():
+            return json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+def refresh_cache(session: Session) -> dict:
+    payload = build_stats(session)
+    payload["atualizado_em"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(CACHE_PATH)
+    except Exception:
+        pass
+    return payload
 
 from app.models import (
     Cnae,

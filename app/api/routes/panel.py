@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_session
-from app.engine.stats_service import build_stats
+from app.engine.stats_service import build_stats, read_cache, refresh_cache
 from app.exports.leads_export import collect_rows, export_bytes
 from app.models import AuditLog, Cnae, Establishment, Export, User
 from app.security.auth import current_user, hash_password, require_user, verify_password
@@ -96,7 +96,11 @@ def painel(request: Request, session: Session = Depends(get_session)):
 def api_stats(
     _: User = Depends(require_user), session: Session = Depends(get_session)
 ) -> JSONResponse:
-    return JSONResponse(build_stats(session))
+    # Serve o cache pré-calculado (instantâneo). Se não houver, calcula uma vez.
+    cached = read_cache()
+    if cached:
+        return JSONResponse(cached)
+    return JSONResponse(refresh_cache(session))
 
 
 # --- Exportações ---------------------------------------------------------------
@@ -378,6 +382,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <h2>Visão geral dos dados</h2>
     <div class="cards" id="totais"><div class="c"><div class="k">Carregando…</div></div></div>
     <div class="cards" id="kpi2" style="margin-top:14px"></div>
+    <div id="stats-ts" class="muted" style="font-size:12px;margin-top:8px"></div>
 
     <h2>Dados importados da Receita Federal</h2>
     <div class="grid2">
@@ -504,6 +509,8 @@ async function load(){
     ['Alta confiança', en.alta_confianca, 'score ≥ 80'],
     ['Alto potencial', en.alto_potencial, 'comercial ≥ 70'],
   ].map(([k,v,sub])=>`<div class="c"><div class="k">${k}</div><div class="v">${fmt(v)}</div><div class="s">${sub}</div></div>`).join('');
+
+  if(s.atualizado_em){ try{ document.getElementById('stats-ts').textContent = 'Indicadores atualizados em '+new Date(s.atualizado_em).toLocaleString('pt-BR'); }catch(e){} }
 
   const ex = await (await fetch('/exports')).json();
   const el = document.getElementById('exports');
