@@ -65,15 +65,28 @@ def _handle(session, task: Task) -> dict:
         return {}
 
     if kind == "export":
-        from app.exports.leads_export import export_leads
-        path = payload["path"]
-        fmt = payload.get("fmt", "xlsx")
-        filt = {k: payload.get(k) for k in ("uf", "cnae_prefix", "min_confidence", "only_active")
-                if payload.get(k) is not None}
-        n = export_leads(session, path, fmt=fmt, **filt)
-        session.add(Export(search_id=task.search_id, format=fmt, filters=filt,
+        from pathlib import Path as _Path
+
+        from app.exports.leads_export import export_bytes
+        p = payload
+        fmt = p.get("fmt", "xlsx")
+        data, _media, n = export_bytes(
+            session, fmt=fmt, layout=p.get("layout", "padrao"),
+            uf=p.get("uf"), municipio=p.get("municipio"),
+            cnae_prefix=p.get("cnae_prefix"),
+            min_confidence=p.get("min_confidence", 0.0),
+            min_commercial=p.get("min_commercial", 0.0),
+            only_active=True, only_with_contact=p.get("only_with_contact", True),
+            com_site=p.get("com_site", False), com_whatsapp=p.get("com_whatsapp", False),
+            com_email=p.get("com_email", False), capital_min=p.get("capital_min"),
+            capital_max=p.get("capital_max"), max_rows=p.get("max_rows", 200000),
+        )
+        path = _Path(p["path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        session.add(Export(search_id=task.search_id, format=fmt, filters=p,
                            row_count=n, file_path=str(path)))
-        return {}
+        return {"rows": n}
 
     if kind == "enrich_establishment":
         return _handle_enrich(session, int(payload["establishment_id"]))

@@ -26,6 +26,7 @@ from app.models.enums import TaskStatus
 from app.security.auth import current_user, hash_password, require_user, verify_password
 
 MAX_EXPORT_ROWS = 50000
+ASYNC_MAX_EXPORT_ROWS = 200000  # export assíncrono (base grande) — Seção 15
 PAUSE_FLAG = Path(os.getenv("WORKER_PAUSE_FLAG", "data/worker_paused.flag"))
 
 router = APIRouter()
@@ -361,6 +362,90 @@ def exportar(
     )
 
 
+# --- Exportação assíncrona (bases grandes) + link temporário (Seção 15) ---------
+@router.get("/api/exportar/async")
+def exportar_async(
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+    uf: str | None = None, municipio: str | None = None, cnae: str | None = None,
+    min_confianca: float = 0.0, min_comercial: float = 0.0,
+    somente_contato: bool = True, com_site: bool = False,
+    com_whatsapp: bool = False, com_email: bool = False,
+    capital_min: float | None = None, capital_max: float | None = None,
+    formato: str = "xlsx", layout: str = "padrao",
+) -> JSONResponse:
+    fmt = formato.lower()
+    if fmt not in ("xlsx", "csv", "json"):
+        fmt = "xlsx"
+    if layout not in ("padrao", "bitrix", "unichat"):
+        layout = "padrao"
+    partes = [p for p in [(uf or ""), (municipio or "").replace(" ", "_"), (cnae or "")] if p]
+    base = "leads_" + ("_".join(partes) if partes else "base")
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    fname = re.sub(r"[^A-Za-z0-9_.-]", "", base) + f"_{stamp}.{fmt}"
+    payload = {
+        "path": str(EXPORTS_DIR / fname), "fmt": fmt, "layout": layout,
+        "uf": uf or None, "municipio": municipio or None, "cnae_prefix": cnae or None,
+        "min_confidence": min_confianca, "min_commercial": min_comercial,
+        "only_with_contact": somente_contato, "com_site": com_site,
+        "com_whatsapp": com_whatsapp, "com_email": com_email,
+        "capital_min": capital_min, "capital_max": capital_max,
+        "max_rows": ASYNC_MAX_EXPORT_ROWS,
+    }
+    t = Task(kind="export", payload=payload, status=TaskStatus.pendente, priority=30)
+    session.add(t)
+    session.add(AuditLog(actor=user.email, action="export_async_enqueue",
+                         detail={"arquivo": fname, **{k: payload[k] for k in
+                                 ("uf", "municipio", "cnae_prefix", "fmt", "layout")}},
+                         created_at=dt.datetime.now(dt.timezone.utc)))
+    session.flush()
+    return JSONResponse({"job": t.id, "arquivo": fname,
+                         "status_url": f"/api/exportar/status/{t.id}"})
+
+
+@router.get("/api/exportar/status/{job}")
+def exportar_status(
+    job: int, _: User = Depends(require_user), session: Session = Depends(get_session)
+) -> JSONResponse:
+    t = session.get(Task, job)
+    if t is None or t.kind != "export":
+        return JSONResponse({"detail": "Job não encontrado"}, status_code=404)
+    st = getattr(t.status, "value", t.status)
+    out: dict = {"status": st}
+    if st == "concluida":
+        from app.security.auth import make_download_token
+        fname = Path((t.payload or {}).get("path", "")).name
+        out["arquivo"] = fname
+        out["download_url"] = f"/baixar/{make_download_token(fname)}"
+        exp = session.scalar(select(Export).where(
+            Export.file_path == (t.payload or {}).get("path")).order_by(Export.id.desc()))
+        out["linhas"] = exp.row_count if exp else None
+    elif st == "falhou":
+        out["erro"] = (t.last_error or "")[:300]
+    return JSONResponse(out)
+
+
+@router.get("/baixar/{token}")
+def baixar_token(token: str, session: Session = Depends(get_session)):
+    """Download por LINK TEMPORÁRIO (sem login) — token assinado com validade."""
+    from app.security.auth import read_download_token
+    fname = read_download_token(token)
+    if not fname:
+        return JSONResponse({"detail": "Link inválido ou expirado"}, status_code=404)
+    safe = Path(fname).name
+    path = (EXPORTS_DIR / safe).resolve()
+    if EXPORTS_DIR.resolve() not in path.parents or not path.is_file():
+        return JSONResponse({"detail": "Arquivo não encontrado"}, status_code=404)
+    try:
+        session.add(AuditLog(actor="link_temporario", action="download_link",
+                             detail={"arquivo": safe},
+                             created_at=dt.datetime.now(dt.timezone.utc)))
+        session.commit()
+    except Exception:
+        session.rollback()
+    return FileResponse(path, filename=safe, media_type="application/octet-stream")
+
+
 # --- Troca de senha ------------------------------------------------------------
 class TrocaSenha(BaseModel):
     senha_atual: str
@@ -515,8 +600,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="chk"><label><input type="checkbox" id="f-contato" checked> Somente com contato</label></div>
         <div class="chk"><label><input type="checkbox" id="f-site"> Somente com site</label></div>
         <div><button id="f-baixar">Baixar</button></div>
+        <div><button id="f-link" style="background:var(--brandsoft);color:var(--brandink)">Gerar arquivo grande (link)</button></div>
       </div>
-      <div class="muted" style="margin-top:12px">Vem sempre ordenado do <b>mais qualificado para o menos</b> (confiança e potencial). Máx. 50 mil linhas por download — refine os filtros para recortes muito grandes.</div>
+      <div id="link-status" class="muted" style="margin-top:10px"></div>
+      <div class="muted" style="margin-top:12px">Download direto: ordenado do <b>mais qualificado para o menos</b>, até 50 mil linhas. Para recortes maiores (até 200 mil), use <b>Gerar arquivo grande</b> — o servidor monta em segundo plano e devolve um <b>link temporário (24h)</b> para baixar ou compartilhar.</div>
     </div></div>
 
     <h2>Exportações já geradas</h2>
@@ -685,7 +772,7 @@ async function loadOpcoes(uf){
     (o.segmentos||[]).map(s=>`<option value="${s.cnae}">${s.cnae} — ${s.descricao} (${fmt(s.total)})</option>`).join('');
 }
 document.getElementById('f-uf').addEventListener('change', e=>loadOpcoes(e.target.value));
-document.getElementById('f-baixar').addEventListener('click', ()=>{
+function exportParams(){
   const p=new URLSearchParams();
   const uf=document.getElementById('f-uf').value; if(uf)p.set('uf',uf);
   const mun=document.getElementById('f-mun').value; if(mun)p.set('municipio',mun);
@@ -696,7 +783,28 @@ document.getElementById('f-baixar').addEventListener('click', ()=>{
   p.set('com_site',document.getElementById('f-site').checked);
   p.set('formato',document.getElementById('f-fmt').value);
   p.set('layout',document.getElementById('f-layout').value);
-  window.location = '/api/exportar?'+p.toString();
+  return p;
+}
+document.getElementById('f-baixar').addEventListener('click', ()=>{
+  window.location = '/api/exportar?'+exportParams().toString();
+});
+document.getElementById('f-link').addEventListener('click', async ()=>{
+  const el=document.getElementById('link-status');
+  el.innerHTML='Gerando arquivo em segundo plano…';
+  try{
+    const r=await (await fetch('/api/exportar/async?'+exportParams().toString())).json();
+    if(!r.job){ el.textContent='Não foi possível iniciar a geração.'; return; }
+    const poll=async()=>{
+      const s=await (await fetch(r.status_url)).json();
+      if(s.status==='concluida'){
+        el.innerHTML=`<b>Pronto!</b> ${s.linhas!=null?fmt(s.linhas)+' linhas · ':''}`
+          +`<a href="${s.download_url}">baixar arquivo</a> `
+          +`<span class="muted">(link válido por 24h — pode compartilhar)</span>`;
+      }else if(s.status==='falhou'){ el.textContent='Falha ao gerar: '+(s.erro||''); }
+      else{ el.innerHTML='Gerando… <span class="muted">('+s.status+')</span>'; setTimeout(poll,3000); }
+    };
+    setTimeout(poll,2000);
+  }catch(e){ el.textContent='Erro ao solicitar a geração.'; }
 });
 loadOpcoes('').catch(()=>{});
 

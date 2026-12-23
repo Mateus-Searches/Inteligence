@@ -71,6 +71,31 @@ def read_session_token(token: str) -> int | None:
         return None
 
 
+# --- Link temporário de download (Seção 15) ------------------------------------
+def make_download_token(filename: str, ttl_seconds: int = 86400) -> str:
+    """Token assinado p/ baixar um arquivo sem login, válido por ttl (padrão 24h)."""
+    import base64
+    b64 = base64.urlsafe_b64encode(filename.encode("utf-8")).decode().rstrip("=")
+    expires = int(time.time()) + ttl_seconds
+    message = f"{b64}.{expires}"
+    return f"{message}.{_sign(message)}"
+
+
+def read_download_token(token: str) -> str | None:
+    """Devolve o nome do arquivo se o token for válido e não expirou, senão None."""
+    import base64
+    try:
+        b64, expires, signature = token.split(".")
+        if not hmac.compare_digest(signature, _sign(f"{b64}.{expires}")):
+            return None
+        if int(expires) < int(time.time()):
+            return None
+        pad = "=" * (-len(b64) % 4)
+        return base64.urlsafe_b64decode(b64 + pad).decode("utf-8")
+    except Exception:
+        return None
+
+
 # --- Dependências FastAPI ------------------------------------------------------
 def current_user(request: Request, session: Session) -> User | None:
     token = request.cookies.get(COOKIE_NAME)
