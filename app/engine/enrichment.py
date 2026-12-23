@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.engine.channels import classify_email, classify_phone
@@ -32,6 +33,20 @@ def candidate_domain(est: Establishment) -> str | None:
     return domain
 
 
+def _upsert_contact(session: Session, est_id: int, *, kind, value_normalized: str,
+                    **fields) -> None:
+    """Adiciona o contato, ou atualiza a validação se já existir (sem duplicar)."""
+    existing = session.scalar(select(Contact).where(
+        Contact.establishment_id == est_id, Contact.kind == kind,
+        Contact.value_normalized == value_normalized))
+    if existing:
+        if fields.get("last_validated_at"):
+            existing.last_validated_at = fields["last_validated_at"]
+        return
+    session.add(Contact(establishment_id=est_id, kind=kind,
+                        value_normalized=value_normalized, **fields))
+
+
 def enrich_establishment(session: Session, est: Establishment, *,
                          crawler: Crawler, source_id: int | None) -> dict:
     """Cria Domain + Contacts e devolve um resumo para o score comercial.
@@ -46,10 +61,19 @@ def enrich_establishment(session: Session, est: Establishment, *,
     res = crawler.crawl(domain)
     now = dt.datetime.now(dt.timezone.utc)
 
-    session.add(Domain(
-        establishment_id=est.id, domain=domain, is_canonical=True,
-        has_https=res.https, website_up=res.site_up, last_checked_at=now,
-    ))
+    # Idempotente: atualiza o Domain se já existir (reenriquecimento não duplica).
+    dom = session.scalar(select(Domain).where(
+        Domain.establishment_id == est.id, Domain.domain == domain))
+    if dom:
+        dom.is_canonical = True
+        dom.has_https = res.https
+        dom.website_up = res.site_up
+        dom.last_checked_at = now
+    else:
+        session.add(Domain(
+            establishment_id=est.id, domain=domain, is_canonical=True,
+            has_https=res.https, website_up=res.site_up, last_checked_at=now,
+        ))
 
     emails = res.contacts.get("emails", {}) if res.contacts else {}
     phones = res.contacts.get("phones", {}) if res.contacts else {}
@@ -57,34 +81,33 @@ def enrich_establishment(session: Session, est: Establishment, *,
 
     for value, e in emails.items():
         cat, hint = classify_email(value.split("@")[0])
-        session.add(Contact(
-            establishment_id=est.id, kind=ContactKind.email,
-            value_raw=value, value_normalized=value, channel_category=cat,
+        _upsert_contact(
+            session, est.id, kind=ContactKind.email, value_normalized=value,
+            value_raw=value, channel_category=cat,
             department_hint=hint, source_id=source_id,
             evidence_url=f"https://{domain}/", method="crawler",
             collected_at=now, last_validated_at=now,
             syntactic_valid=e.get("syntactic_valid", True),
-        ))
+        )
     for e164, p in phones.items():
-        corroborated = bool(est.rf_telefone1 and e164.endswith(est.rf_telefone1[-8:]))
         cat, hint = classify_phone(on_contact_page=True)
-        session.add(Contact(
-            establishment_id=est.id, kind=ContactKind.telefone,
-            value_raw=e164, value_normalized=e164, channel_category=cat,
+        _upsert_contact(
+            session, est.id, kind=ContactKind.telefone, value_normalized=e164,
+            value_raw=e164, channel_category=cat,
             department_hint=hint, source_id=source_id,
             evidence_url=f"https://{domain}/", method="crawler",
             collected_at=now, last_validated_at=now,
             syntactic_valid=True, line_type=p.get("line_type"),
-        ))
+        )
     if has_wa:
-        session.add(Contact(
-            establishment_id=est.id, kind=ContactKind.whatsapp,
-            value_raw="wa.me (site)", value_normalized=f"wa:{domain}",
+        _upsert_contact(
+            session, est.id, kind=ContactKind.whatsapp,
+            value_normalized=f"wa:{domain}", value_raw="wa.me (site)",
             channel_category=ChannelCategory.C, department_hint="whatsapp comercial",
             source_id=source_id, evidence_url=f"https://{domain}/",
             method="crawler", collected_at=now, last_validated_at=now,
             syntactic_valid=True,
-        ))
+        )
     session.flush()
 
     conversion = bool(emails or phones or has_wa) if res.site_up else (

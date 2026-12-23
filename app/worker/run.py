@@ -27,6 +27,8 @@ POLL_SECONDS = 5
 MAX_ATTEMPTS = int(os.getenv("WORKER_MAX_ATTEMPTS", "3"))
 CONCURRENCY = int(os.getenv("WORKER_CONCURRENCY", "4"))
 PAUSE_FLAG = Path(os.getenv("WORKER_PAUSE_FLAG", "data/worker_paused.flag"))
+# Reenriquecimento: não re-crawleia um lead cujo score é mais novo que isto.
+REENRICH_MIN_DAYS = int(os.getenv("REENRICH_MIN_DAYS", "14"))
 
 
 def _handle(session, task: Task) -> dict:
@@ -89,10 +91,13 @@ def _handle_enrich(session, eid: int) -> dict:
     est = session.get(Establishment, eid)
     if est is None:
         return {"skipped": "inexistente"}
-    # Idempotência: se já tem score atual, não re-enriquece (evita Domain duplicado).
-    if session.scalar(select(Score.id).where(
-            Score.establishment_id == eid, Score.is_current.is_(True))):
-        return {"skipped": "ja_enriquecido"}
+    # Reenriquecimento: pula apenas se o score atual for recente (< REENRICH_MIN_DAYS).
+    cur = session.scalar(select(Score).where(
+        Score.establishment_id == eid, Score.is_current.is_(True)))
+    if cur and cur.computed_at:
+        idade = (dt.datetime.now(dt.timezone.utc) - cur.computed_at).days
+        if idade < REENRICH_MIN_DAYS:
+            return {"skipped": "recente"}
 
     seed_sources(session)
     src_id = session.scalar(select(Source.id).where(Source.key == "company_site"))
