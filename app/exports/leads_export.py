@@ -93,7 +93,7 @@ def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
                  min_confidence=0.0, min_commercial=0.0, only_active=True,
                  only_with_contact=False, com_site=False, com_whatsapp=False,
                  com_email=False, capital_min=None, capital_max=None,
-                 max_rows=None) -> list[dict]:
+                 max_rows=None, offset=None) -> list[dict]:
     suppressed = _suppressed_values(session)
     q = (select(Establishment, Score, Company)
          .join(Score, (Score.establishment_id == Establishment.id) & (Score.is_current.is_(True)))
@@ -130,7 +130,10 @@ def collect_rows(session: Session, *, uf=None, municipio=None, cnae_prefix=None,
     # Mais qualificados primeiro (confiança, depois potencial comercial).
     q = (q.where(Score.confidence >= min_confidence,
                  Score.commercial >= min_commercial)
-          .order_by(Score.confidence.desc(), Score.commercial.desc()))
+          .order_by(Score.confidence.desc(), Score.commercial.desc(),
+                    Establishment.id.asc()))
+    if offset:
+        q = q.offset(offset)
     if max_rows:
         q = q.limit(max_rows)
 

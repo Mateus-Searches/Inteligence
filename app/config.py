@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     google_places_enabled: bool = False
     google_places_daily_budget: int = 0  # máx. consultas/dia (0 = desligado)
 
+    # --- API v1 para integrações (Bitrix24, Unichat, n8n) — Seção 19 ---
+    crm_api_token: str = ""  # token Bearer; vazio = API v1 só aceita login de sessão
+
     # --- Aplicação ---
     environment: str = "development"
     secret_key: str = "troque-esta-chave-em-producao"

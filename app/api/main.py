@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI
 
 from app import __version__
 from app.config import get_settings
-from app.api.routes import auth, companies, health, panel, searches
+from app.api.routes import auth, companies, crm, health, panel, searches
 from app.security.auth import require_user
 
 _settings = get_settings()
@@ -35,6 +35,9 @@ app.include_router(auth.router, tags=["auth"])
 
 # Painel e dados — exigem login
 app.include_router(panel.router, tags=["painel"])
+
+# API v1 para integrações — autentica por Bearer token ou sessão (ver crm.require_api)
+app.include_router(crm.router, tags=["api-v1"])
 app.include_router(
     searches.router,
     prefix="/searches",
