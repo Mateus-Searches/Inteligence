@@ -78,7 +78,26 @@ def _handle(session, task: Task) -> dict:
     if kind == "enrich_establishment":
         return _handle_enrich(session, int(payload["establishment_id"]))
 
+    if kind == "places_fallback":
+        return _handle_places_fallback(session, int(payload["establishment_id"]))
+
     raise ValueError(f"sem handler para '{kind}'")
+
+
+def _handle_places_fallback(session, eid: int) -> dict:
+    from app.engine.places_fallback import places_fallback_for
+    from app.sources.registry import seed_sources
+
+    est = session.get(Establishment, eid)
+    if est is None:
+        return {"skipped": "inexistente"}
+    seed_sources(session)
+    src_id = session.scalar(select(Source.id).where(Source.key == "google_places"))
+    res = places_fallback_for(session, est, source_id=src_id)
+    if res.get("budget_exceeded"):
+        # Cota diária esgotada: devolve a tarefa p/ amanhã sem consumir tentativa.
+        return {"reschedule_hours": 20}
+    return {}
 
 
 def _handle_enrich(session, eid: int) -> dict:
@@ -125,7 +144,12 @@ def run_once() -> bool:
         except Exception as e:  # noqa: BLE001
             failed_exc = e
 
-        if failed_exc is None:
+        if failed_exc is None and result.get("reschedule_hours"):
+            # Reagendamento controlado (ex.: cota diária de API esgotada).
+            task.status = TaskStatus.pendente
+            task.scheduled_at = (dt.datetime.now(dt.timezone.utc)
+                                 + dt.timedelta(hours=float(result["reschedule_hours"])))
+        elif failed_exc is None:
             task.status = (TaskStatus.bloqueada if result.get("blocked")
                            else TaskStatus.concluida)
         elif task.attempts >= MAX_ATTEMPTS:
