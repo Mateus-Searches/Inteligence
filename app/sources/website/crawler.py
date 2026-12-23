@@ -21,21 +21,34 @@ from app.sources.website.robots import can_fetch, crawl_delay
 
 BLOCK_STATUSES = {401, 403, 407, 429}
 
-# Marcadores de página de desafio/CAPTCHA (status 200, mas é um muro anti-robô).
-# Detectar e RECUAR — nunca contornar (Seção 4).
-CHALLENGE_MARKERS = (
-    "g-recaptcha", "recaptcha/api.js", "grecaptcha.", "www.google.com/recaptcha",
-    "hcaptcha.com", "h-captcha", "cf-challenge", "challenge-platform",
-    "/cdn-cgi/challenge", "turnstile", "px-captcha", "datadome",
-    "unusual traffic", "are you a robot", "verify you are human",
-    "não sou um robô", "verifique que você é humano", "acesso negado",
+# Frases INEQUÍVOCAS de muro de verificação anti-robô (status 200, mas é um
+# "challenge wall"). Detectar e RECUAR — nunca contornar (Seção 4).
+# IMPORTANTE: NÃO tratamos a mera presença de reCAPTCHA/hCaptcha (comum em
+# formulários de contato legítimos) nem do beacon do Cloudflare (/cdn-cgi/
+# challenge-platform, injetado em sites normais) como bloqueio — isso gerava
+# falso positivo e descartava bons contatos. Só frases de muro real contam.
+CHALLENGE_PHRASES = (
+    "just a moment...",
+    "checking your browser before accessing",
+    "enable javascript and cookies to continue",
+    "attention required! | cloudflare",
+    "ddos protection by cloudflare",
+    "verifying you are human",
+    "verify you are human",
+    "please verify you are a human",
+    "one more step before you continue",
+    "confirme que você é humano",
+    "aguarde enquanto verificamos",
+    "estamos verificando a segurança da sua conexão",
+    "verificando se o site",
+    "você precisa habilitar o javascript e os cookies",
 )
 
 
 def looks_like_challenge(html: str) -> bool:
-    """Heurística: a página é um desafio/CAPTCHA em vez de conteúdo real."""
+    """True só quando a página é claramente um muro de verificação anti-robô."""
     low = html[:30000].lower()
-    return any(m in low for m in CHALLENGE_MARKERS)
+    return any(p in low for p in CHALLENGE_PHRASES)
 
 
 @dataclass
