@@ -1,24 +1,35 @@
-"""Loop de worker autônomo. Roda no servidor (docker compose), sem Claude.
+"""Loop de worker autônomo (Seção 12). Roda no servidor (docker compose), sem Claude.
 
-Consome a fila `tasks` por prioridade e executa o handler correspondente, com
-registro de erro por tarefa. Handlers ativos: import_cnpj, run_search, export.
+- Consome a fila `tasks` por prioridade, com vários workers em paralelo.
+- Cada tarefa é atômica (SAVEPOINT): ou grava tudo, ou nada — e o status sempre
+  é registrado.
+- Retry com backoff; após esgotar as tentativas a tarefa vira `falhou` (DLQ).
+- `bloqueada` para CAPTCHA/acesso restrito (não re-tenta).
+- Recupera tarefas presas após reinício; honra pausa/retomada (arquivo-flag).
+Handlers: import_cnpj, run_search, export, enrich_establishment.
 """
 from __future__ import annotations
 
 import datetime as dt
+import os
+import threading
 import time
+from pathlib import Path
 
 from sqlalchemy import select
 
 from app.db import session_scope
-from app.models import Export, Search, Task
+from app.models import Establishment, Export, Score, Search, Source, Task
 from app.models.enums import TaskStatus
-from app.worker.tasks import claim_next_task
+from app.worker.tasks import claim_next_task, recover_stale
 
 POLL_SECONDS = 5
+MAX_ATTEMPTS = int(os.getenv("WORKER_MAX_ATTEMPTS", "3"))
+CONCURRENCY = int(os.getenv("WORKER_CONCURRENCY", "4"))
+PAUSE_FLAG = Path(os.getenv("WORKER_PAUSE_FLAG", "data/worker_paused.flag"))
 
 
-def _handle(session, task: Task) -> None:
+def _handle(session, task: Task) -> dict:
     payload = dict(task.payload or {})
     kind = task.kind
 
@@ -41,15 +52,17 @@ def _handle(session, task: Task) -> None:
             imp.import_socios(session, payload["socios_path"], allowed)
         if payload.get("simples_path"):
             imp.import_simples(session, payload["simples_path"], allowed)
+        return {}
 
-    elif kind == "run_search":
+    if kind == "run_search":
         from app.engine.search_runner import run_search
         search = session.scalar(select(Search).where(Search.id == task.search_id))
         if search is None:
             raise ValueError(f"search {task.search_id} não encontrada")
         run_search(session, search)
+        return {}
 
-    elif kind == "export":
+    if kind == "export":
         from app.exports.leads_export import export_leads
         path = payload["path"]
         fmt = payload.get("fmt", "xlsx")
@@ -58,8 +71,40 @@ def _handle(session, task: Task) -> None:
         n = export_leads(session, path, fmt=fmt, **filt)
         session.add(Export(search_id=task.search_id, format=fmt, filters=filt,
                            row_count=n, file_path=str(path)))
-    else:
-        raise ValueError(f"sem handler para '{kind}'")
+        return {}
+
+    if kind == "enrich_establishment":
+        return _handle_enrich(session, int(payload["establishment_id"]))
+
+    raise ValueError(f"sem handler para '{kind}'")
+
+
+def _handle_enrich(session, eid: int) -> dict:
+    from app.engine.commercial_score import CommercialInput
+    from app.engine.enrichment import enrich_establishment
+    from app.engine.scoring_service import score_establishment
+    from app.sources.registry import seed_sources
+    from app.sources.website.crawler import Crawler
+
+    est = session.get(Establishment, eid)
+    if est is None:
+        return {"skipped": "inexistente"}
+    # Idempotência: se já tem score atual, não re-enriquece (evita Domain duplicado).
+    if session.scalar(select(Score.id).where(
+            Score.establishment_id == eid, Score.is_current.is_(True))):
+        return {"skipped": "ja_enriquecido"}
+
+    seed_sources(session)
+    src_id = session.scalar(select(Source.id).where(Source.key == "company_site"))
+    summ = enrich_establishment(session, est, crawler=Crawler(), source_id=src_id)
+    recent = bool(est.data_inicio_atividade
+                  and (dt.date.today() - est.data_inicio_atividade).days <= 540)
+    ci = CommercialInput(
+        site_found=summ.get("site_found"), site_up=summ.get("site_found"),
+        https=summ.get("https"), conversion_channel=summ.get("conversion_channel"),
+        recently_opened=recent, segment_potential=0.6)
+    score_establishment(session, est, commercial=ci)
+    return {"blocked": bool(summ.get("blocked"))}
 
 
 def run_once() -> bool:
@@ -67,21 +112,62 @@ def run_once() -> bool:
         task = claim_next_task(s)
         if task is None:
             return False
+        result: dict = {}
+        failed_exc: Exception | None = None
         try:
-            _handle(s, task)
-            task.status = TaskStatus.concluida
-        except Exception as e:  # registra e segue
-            task.status = TaskStatus.falhou
-            task.last_error = f"{type(e).__name__}: {e}"[:2000]
+            with s.begin_nested():  # SAVEPOINT: writes do handler são atômicos
+                result = _handle(s, task)
+        except Exception as e:  # noqa: BLE001
+            failed_exc = e
+
+        if failed_exc is None:
+            task.status = (TaskStatus.bloqueada if result.get("blocked")
+                           else TaskStatus.concluida)
+        elif task.attempts >= MAX_ATTEMPTS:
+            task.status = TaskStatus.falhou  # DLQ
+            task.last_error = f"{type(failed_exc).__name__}: {failed_exc}"[:2000]
+        else:
+            task.status = TaskStatus.pendente  # re-tenta com backoff
+            task.scheduled_at = (dt.datetime.now(dt.timezone.utc)
+                                 + dt.timedelta(minutes=5 * task.attempts))
+            task.last_error = f"{type(failed_exc).__name__}: {failed_exc}"[:2000]
         task.finished_at = dt.datetime.now(dt.timezone.utc)
         return True
 
 
-def main() -> None:
-    print("worker iniciado — consumindo a fila (Ctrl+C para sair)")
+def _paused() -> bool:
+    return PAUSE_FLAG.exists()
+
+
+def _loop(idx: int) -> None:
     while True:
-        if not run_once():
+        try:
+            if _paused():
+                time.sleep(POLL_SECONDS)
+                continue
+            if not run_once():
+                time.sleep(POLL_SECONDS)
+        except Exception as e:  # loop nunca morre por causa de uma tarefa
+            print(f"[worker {idx}] erro no loop: {type(e).__name__}: {e}", flush=True)
             time.sleep(POLL_SECONDS)
+
+
+def main() -> None:
+    try:
+        with session_scope() as s:
+            n = recover_stale(s)
+        if n:
+            print(f"recuperadas {n} tarefa(s) presa(s)", flush=True)
+    except Exception as e:
+        print(f"recover_stale falhou: {e}", flush=True)
+
+    print(f"worker iniciado — {CONCURRENCY} thread(s), consumindo a fila", flush=True)
+    threads = [threading.Thread(target=_loop, args=(i,), daemon=True)
+               for i in range(max(1, CONCURRENCY))]
+    for t in threads:
+        t.start()
+    while True:
+        time.sleep(3600)
 
 
 if __name__ == "__main__":

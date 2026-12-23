@@ -1,40 +1,50 @@
-"""Esqueleto dos workers autônomos (Fase 6/13).
+"""Fila de tarefas dos workers autônomos (Seção 12).
 
-Em produção, um loop de worker consome a tabela `tasks` (ou Redis/Celery),
-executa a etapa (import_cnpj, run_search, crawl_site, enrich, score...) com
-retry/backoff e circuit breaker, e grava checkpoints — tudo sem Claude.
-Este módulo define o contrato; a execução completa entra na Fase 6.
+Consome a tabela `tasks` por prioridade com FOR UPDATE SKIP LOCKED (permite
+vários workers em paralelo sem pegar a mesma tarefa). Respeita `scheduled_at`
+(backoff de retry) e oferece recuperação de tarefas presas após reinício.
 """
 from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import Task
 from app.models.enums import TaskStatus
 
-HANDLERS: dict[str, str] = {
-    "import_cnpj": "app.sources.cnpj_rf.importer",
-    "run_search": "app.engine.search_runner (Fase 6)",
-    "crawl_site": "app.sources.website.crawler (Fase 3)",
-    "enrich": "app.engine.enrichment (Fase 4)",
-    "score": "app.engine.scoring_service",
-}
+HANDLERS = ("import_cnpj", "run_search", "export", "enrich_establishment", "score")
 
 
 def claim_next_task(session: Session) -> Task | None:
-    """Pega a próxima tarefa pendente por prioridade (FOR UPDATE SKIP LOCKED em PG)."""
+    """Pega a próxima tarefa pendente e pronta (scheduled_at vencido), por prioridade."""
+    now = dt.datetime.now(dt.timezone.utc)
     stmt = (
-        select(Task).where(Task.status == TaskStatus.pendente)
-        .order_by(Task.priority.asc(), Task.id.asc()).limit(1)
+        select(Task)
+        .where(
+            Task.status == TaskStatus.pendente,
+            or_(Task.scheduled_at.is_(None), Task.scheduled_at <= now),
+        )
+        .order_by(Task.priority.asc(), Task.id.asc())
+        .limit(1)
         .with_for_update(skip_locked=True)
     )
     task = session.scalar(stmt)
     if task:
         task.status = TaskStatus.em_andamento
-        task.started_at = dt.datetime.now(dt.timezone.utc)
+        task.started_at = now
         task.attempts += 1
         session.flush()
     return task
+
+
+def recover_stale(session: Session, older_than_minutes: int = 30) -> int:
+    """Devolve à fila tarefas 'em_andamento' presas (worker reiniciou no meio)."""
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=older_than_minutes)
+    res = session.execute(
+        update(Task)
+        .where(Task.status == TaskStatus.em_andamento, Task.started_at < cutoff)
+        .values(status=TaskStatus.pendente)
+    )
+    return res.rowcount or 0

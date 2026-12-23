@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from pathlib import Path
 
@@ -20,10 +21,12 @@ from sqlalchemy.orm import Session
 from app.db import get_session
 from app.engine.stats_service import build_stats, read_cache, refresh_cache
 from app.exports.leads_export import collect_rows, export_bytes
-from app.models import AuditLog, Cnae, Establishment, Export, User
+from app.models import AuditLog, Cnae, Establishment, Export, Task, User
+from app.models.enums import TaskStatus
 from app.security.auth import current_user, hash_password, require_user, verify_password
 
 MAX_EXPORT_ROWS = 50000
+PAUSE_FLAG = Path(os.getenv("WORKER_PAUSE_FLAG", "data/worker_paused.flag"))
 
 router = APIRouter()
 
@@ -133,6 +136,48 @@ def exports_download(
     except Exception:
         session.rollback()
     return FileResponse(path, filename=safe, media_type="application/octet-stream")
+
+
+# --- Fila de processamento / workers (Seção 12) --------------------------------
+@router.get("/api/fila")
+def api_fila(
+    _: User = Depends(require_user), session: Session = Depends(get_session)
+) -> JSONResponse:
+    counts = {s.value: 0 for s in TaskStatus}
+    for st, n in session.execute(
+        select(Task.status, func.count())
+        .where(Task.kind == "enrich_establishment")
+        .group_by(Task.status)
+    ).all():
+        counts[getattr(st, "value", st)] = int(n)
+    uma_hora = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)
+    por_hora = int(session.scalar(
+        select(func.count()).select_from(Task).where(
+            Task.kind == "enrich_establishment",
+            Task.finished_at >= uma_hora,
+            Task.status.in_([TaskStatus.concluida, TaskStatus.bloqueada]),
+        )) or 0)
+    return JSONResponse({"contadores": counts, "por_hora": por_hora,
+                         "pausado": PAUSE_FLAG.exists()})
+
+
+@router.post("/api/fila/pausar")
+def api_fila_pausar(_: User = Depends(require_user)) -> JSONResponse:
+    try:
+        PAUSE_FLAG.parent.mkdir(parents=True, exist_ok=True)
+        PAUSE_FLAG.write_text("paused")
+    except Exception:
+        pass
+    return JSONResponse({"pausado": True})
+
+
+@router.post("/api/fila/retomar")
+def api_fila_retomar(_: User = Depends(require_user)) -> JSONResponse:
+    try:
+        PAUSE_FLAG.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return JSONResponse({"pausado": False})
 
 
 # --- Amostra dos leads mais qualificados (Seção 10) ----------------------------
@@ -384,6 +429,15 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="cards" id="kpi2" style="margin-top:14px"></div>
     <div id="stats-ts" class="muted" style="font-size:12px;margin-top:8px"></div>
 
+    <h2>Fila de processamento (workers)</h2>
+    <div class="panel"><div class="body">
+      <div id="fila" class="muted">Carregando…</div>
+      <div style="margin-top:12px;display:flex;gap:10px">
+        <button id="btn-pausar" class="filtros" style="padding:9px 16px;border:0;border-radius:9px;background:var(--amber);color:#fff;font-weight:700;cursor:pointer">Pausar workers</button>
+        <button id="btn-retomar" class="filtros" style="padding:9px 16px;border:0;border-radius:9px;background:var(--green);color:#fff;font-weight:700;cursor:pointer">Retomar</button>
+      </div>
+    </div></div>
+
     <h2>Dados importados da Receita Federal</h2>
     <div class="grid2">
       <div class="panel"><h3>Resumo da base</h3><div class="body" id="import-resumo">…</div></div>
@@ -521,6 +575,26 @@ async function load(){
     {t:'',k:'nome',f:v=>`<a class="dl" href="/exports/${encodeURIComponent(v)}">Baixar</a>`}]); }
 }
 load().catch(e=>{document.getElementById('totais').innerHTML='<div class="c"><div class="k">Erro ao carregar</div><div class="s">'+e+'</div></div>';});
+
+// ---- Fila de processamento ----
+async function loadFila(){
+  try{
+    const f = await (await fetch('/api/fila')).json();
+    const c = f.contadores||{};
+    const el = document.getElementById('fila');
+    const chip = (lbl,v,cor)=>`<span class="pill" style="background:${cor||'var(--brandsoft)'};color:${cor?'#fff':'var(--brandink)'}">${lbl}: ${fmt(v||0)}</span>`;
+    el.innerHTML = (f.pausado?'<span class="pill" style="background:#fdeaea;color:#b91c1c">PAUSADO</span> ':'')
+      + chip('pendentes',c.pendente)
+      + chip('em andamento',c.em_andamento,'var(--brand)')
+      + chip('concluídas',c.concluida,'var(--green)')
+      + chip('bloqueadas',c.bloqueada,'var(--amber)')
+      + chip('falhas (DLQ)',c.falhou,'#dc2626')
+      + ` &nbsp; <span class="muted">${fmt(f.por_hora)} processadas/última hora</span>`;
+  }catch(e){ document.getElementById('fila').textContent='Não foi possível carregar a fila.'; }
+}
+document.getElementById('btn-pausar').addEventListener('click', async()=>{ await fetch('/api/fila/pausar',{method:'POST'}); loadFila(); });
+document.getElementById('btn-retomar').addEventListener('click', async()=>{ await fetch('/api/fila/retomar',{method:'POST'}); loadFila(); });
+loadFila(); setInterval(loadFila, 15000);
 
 // ---- Amostra de leads ----
 (async function(){
