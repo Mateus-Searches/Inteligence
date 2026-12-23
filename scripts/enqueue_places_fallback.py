@@ -73,7 +73,7 @@ def main() -> int:
         for eid, capital in s.execute(q):
             if eid in enfileirados:
                 continue
-            prio = 60 if (capital or 0) >= 100000 else 110
+            prio = 20 if (capital or 0) >= 100000 else 40
             batch.append(Task(kind="places_fallback",
                               payload={"establishment_id": int(eid)},
                               status=TaskStatus.pendente, priority=prio))

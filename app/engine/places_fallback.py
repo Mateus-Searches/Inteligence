@@ -8,6 +8,8 @@ quando o site da empresa recusa o acesso ou não existe.
 from __future__ import annotations
 
 import datetime as dt
+import re
+import unicodedata
 from urllib.parse import urlparse
 
 from sqlalchemy import select
@@ -17,10 +19,32 @@ from app.config import get_settings
 from app.engine.enrichment import _upsert_contact
 from app.engine.normalize import normalize_phone_br
 from app.models import Company, Domain, Establishment
-from app.models.enums import ContactKind
+from app.models.enums import ChannelCategory, ContactKind
 from app.sources.places.client import PlacesClient, PlacesDisabled
 
 METHOD = "places_api"
+
+# Tokens genéricos que não ajudam a confirmar que é a mesma empresa.
+_STOP = {
+    "ltda", "me", "mei", "epp", "eireli", "sa", "s", "a", "cia", "comercio",
+    "comercial", "servicos", "servico", "industria", "industrial", "e", "de",
+    "da", "do", "dos", "das", "em", "para", "ltda.", "representacoes",
+    "empreendimentos", "participacoes", "distribuidora", "grupo", "go",
+}
+
+
+def _norm_tokens(text: str) -> set[str]:
+    t = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    t = re.sub(r"[^a-zA-Z0-9 ]", " ", t).lower()
+    return {w for w in t.split() if len(w) >= 4 and w not in _STOP}
+
+
+def _name_matches(empresa: str, display: str) -> bool:
+    """True se o nome do Google confere com o da empresa (evita casar errado)."""
+    a, b = _norm_tokens(empresa), _norm_tokens(display)
+    if not a or not b:
+        return False
+    return len(a & b) >= 1
 
 
 def _redis():
@@ -55,18 +79,20 @@ def _consume_budget() -> int:
     return n
 
 
-def _query_for(session: Session, est: Establishment) -> str | None:
+def _query_for(session: Session, est: Establishment) -> tuple[str, str] | None:
+    """Devolve (nome_da_empresa, query_textual) ou None."""
     nome = est.nome_fantasia
     if not nome:
         nome = session.scalar(select(Company.razao_social).where(Company.id == est.company_id))
     if not nome:
         return None
-    partes = [nome.strip()]
+    nome = nome.strip()
+    partes = [nome]
     if est.municipio_nome:
         partes.append(est.municipio_nome.strip())
     if est.uf:
         partes.append(est.uf.strip())
-    return ", ".join(partes)
+    return nome, ", ".join(partes)
 
 
 def places_fallback_for(session: Session, est: Establishment, *,
@@ -82,9 +108,10 @@ def places_fallback_for(session: Session, est: Establishment, *,
         return {"skipped": "places_inerte"}
     if budget_remaining() <= 0:
         return {"budget_exceeded": True}
-    query = _query_for(session, est)
-    if not query:
+    qf = _query_for(session, est)
+    if not qf:
         return {"skipped": "sem_nome"}
+    nome, query = qf
 
     # Conta a chamada ANTES de executá-la (conservador: falha também consome cota).
     _consume_budget()
@@ -100,6 +127,13 @@ def places_fallback_for(session: Session, est: Establishment, *,
         return {"found": False, "query": query}
 
     storable, _ = PlacesClient.split_result(places[0])
+    display = (storable.get("displayName") or {})
+    display_text = display.get("text") if isinstance(display, dict) else str(display)
+
+    # TRAVA DE PRECISÃO: só grava se o nome do Google confere com o da empresa.
+    if not _name_matches(nome, display_text or ""):
+        return {"found": True, "low_match": True, "google": display_text, "query": query}
+
     now = dt.datetime.now(dt.timezone.utc)
     site_uri = storable.get("websiteUri")
     phone_raw = (storable.get("nationalPhoneNumber")
@@ -122,11 +156,14 @@ def places_fallback_for(session: Session, est: Establishment, *,
     if phone_raw:
         np = normalize_phone_br(phone_raw, default_ddd=None)
         if np and np.get("valid") and np.get("e164"):
+            # Telefone público do Google = linha de atendimento (não é o dono).
             _upsert_contact(
                 session, est.id, kind=ContactKind.telefone,
                 value_normalized=np["e164"], value_raw=phone_raw,
+                channel_category=ChannelCategory.D, department_hint="atendimento",
                 source_id=source_id, evidence_url=evidence, method=METHOD,
                 collected_at=now, line_type=np.get("line_type"),
+                confidence_points=0.4,
             )
             got_phone = True
 
