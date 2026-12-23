@@ -18,17 +18,26 @@ def _best_contact_confidence(session: Session, est: Establishment) -> dict:
     ).all()
     best = {"score": 0.0, "band": None, "breakdown": {"nota": "sem contato coletado"}}
     for c in contacts:
+        # Contato colhido no site OFICIAL da própria empresa (crawler) é vínculo
+        # primário; Places (method places_api) é fonte oficial de terceiro.
+        own_site = (c.method == "crawler")
+        if c.kind == ContactKind.email:
+            tech = bool(c.domain_mx_ok) or bool(c.syntactic_valid)
+        else:  # telefone/whatsapp — só guardamos valor normalizado/válido
+            tech = bool(c.value_normalized)
+        link = own_site or c.channel_category in (
+            ChannelCategory.A, ChannelCategory.B, ChannelCategory.C)
+        corrob = 1 if (est.rf_telefone1 and c.value_raw
+                       and est.rf_telefone1 in c.value_raw) else 0
         ci = ConfidenceInput(
             cnpj_valid=True,  # veio da base oficial
             situacao_ativa=est.is_active,
             name_consistent=True,
-            business_link_confirmed=c.channel_category in (
-                ChannelCategory.A, ChannelCategory.B, ChannelCategory.C),
-            from_official_company_source=(c.source_id is not None),
-            independent_corroborations=1 if (est.rf_telefone1 and
-                                             est.rf_telefone1 in c.value_raw) else 0,
+            business_link_confirmed=link,
+            from_official_company_source=own_site,
+            independent_corroborations=corrob,
             data_age_days=0,
-            tech_valid=bool(c.syntactic_valid),
+            tech_valid=tech,
             prior_commercial_confirmation=False,
             shared_unrelated=c.shared_across_companies,
             likely_accountant=c.likely_accountant,
