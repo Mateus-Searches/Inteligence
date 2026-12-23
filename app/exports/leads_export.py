@@ -57,14 +57,20 @@ def _suppressed_values(session: Session) -> set[str]:
 
 def _best_from(rows: list, suppressed: set[str]) -> dict:
     """Melhores contatos a partir de uma lista já carregada (sem consultar o banco)."""
+    # Ordena por: contato próprio (não compartilhado) primeiro, depois canal (A..E).
     rows = sorted(
         rows,
-        key=lambda c: (c.channel_category.value if c.channel_category else "Z"),
+        key=lambda c: (
+            1 if getattr(c, "shared_across_companies", False) else 0,
+            c.channel_category.value if c.channel_category else "Z",
+        ),
     )
     phones = [c for c in rows if c.kind == ContactKind.telefone
               and c.value_normalized not in suppressed]
+    # E-mail: descarta sintaxe inválida / domínio sem MX (indeliverável).
     emails = [c for c in rows if c.kind == ContactKind.email
-              and c.value_normalized not in suppressed]
+              and c.value_normalized not in suppressed
+              and getattr(c, "domain_mx_ok", None) is not False]
     whats = [c for c in rows if c.kind == ContactKind.whatsapp]
     best = rows[0] if rows else None
     return {
