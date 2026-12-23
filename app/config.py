@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     google_maps_api_key: str = ""
     google_places_enabled: bool = False
     google_places_daily_budget: int = 0  # máx. consultas/dia (0 = desligado)
+    google_places_unit_cost_brl: float = 0.18  # custo estimado por consulta (ajustável)
 
     # --- API v1 para integrações (Bitrix24, Unichat, n8n) — Seção 19 ---
     crm_api_token: str = ""  # token Bearer; vazio = API v1 só aceita login de sessão

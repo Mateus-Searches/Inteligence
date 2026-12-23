@@ -180,6 +180,37 @@ def api_fila_retomar(_: User = Depends(require_user)) -> JSONResponse:
     return JSONResponse({"pausado": False})
 
 
+@router.get("/api/custos")
+def api_custos(
+    _: User = Depends(require_user), session: Session = Depends(get_session)
+) -> JSONResponse:
+    """Monitor financeiro (Seção 17): consumo e custo estimado por fonte."""
+    from app.config import get_settings
+    from app.engine.places_fallback import budget_remaining, usage_today
+    from app.models import Contact
+
+    s = get_settings()
+    unit = float(s.google_places_unit_cost_brl)
+    usadas = usage_today()
+    contatos_places = int(session.scalar(
+        select(func.count()).select_from(Contact).where(Contact.method == "places_api")) or 0)
+    custo_hoje = round(usadas * unit, 2)
+    custo_por_contato = round(custo_hoje / contatos_places, 2) if contatos_places else None
+    return JSONResponse({
+        "places": {
+            "habilitado": s.paid_sources_enabled and s.google_places_enabled,
+            "teto_dia": int(s.google_places_daily_budget),
+            "usadas_hoje": usadas,
+            "restante_hoje": budget_remaining(),
+            "custo_unitario_brl": unit,
+            "custo_estimado_hoje_brl": custo_hoje,
+            "contatos_obtidos": contatos_places,
+            "custo_por_contato_brl": custo_por_contato,
+        },
+        "crawler": {"fonte": "site da empresa", "custo": "gratuito"},
+    })
+
+
 # --- Amostra dos leads mais qualificados (Seção 10) ----------------------------
 @router.get("/api/leads/amostra")
 def leads_amostra(
@@ -438,6 +469,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div></div>
 
+    <h2>Custos das fontes (monitor financeiro)</h2>
+    <div class="panel"><div class="body"><div id="custos" class="muted">Carregando…</div></div></div>
+
     <h2>Dados importados da Receita Federal</h2>
     <div class="grid2">
       <div class="panel"><h3>Resumo da base</h3><div class="body" id="import-resumo">…</div></div>
@@ -595,6 +629,24 @@ async function loadFila(){
 document.getElementById('btn-pausar').addEventListener('click', async()=>{ await fetch('/api/fila/pausar',{method:'POST'}); loadFila(); });
 document.getElementById('btn-retomar').addEventListener('click', async()=>{ await fetch('/api/fila/retomar',{method:'POST'}); loadFila(); });
 loadFila(); setInterval(loadFila, 15000);
+
+// ---- Custos das fontes ----
+async function loadCustos(){
+  try{
+    const d = (await (await fetch('/api/custos')).json()).places||{};
+    const brl = v => (v==null?'—':('R$ '+Number(v).toFixed(2).replace('.',',')));
+    const chip = (lbl,v,cor)=>`<span class="pill" style="background:${cor||'var(--brandsoft)'};color:${cor?'#fff':'var(--brandink)'}">${lbl}: ${v}</span>`;
+    const el = document.getElementById('custos');
+    const st = d.habilitado ? chip('Places ativo',' ','var(--green)') : '<span class="pill" style="background:#eee;color:#555">Places desligado</span>';
+    el.innerHTML = st
+      + chip('consultas hoje', `${fmt(d.usadas_hoje)} / ${fmt(d.teto_dia)}`)
+      + chip('custo estimado hoje', brl(d.custo_estimado_hoje_brl), 'var(--brand)')
+      + chip('contatos via Places', fmt(d.contatos_obtidos))
+      + chip('custo por contato', brl(d.custo_por_contato_brl))
+      + ` &nbsp; <span class="muted">crawler de sites: gratuito · custo unitário Places ${brl(d.custo_unitario_brl)} (estimado)</span>`;
+  }catch(e){ document.getElementById('custos').textContent='Não foi possível carregar os custos.'; }
+}
+loadCustos(); setInterval(loadCustos, 60000);
 
 // ---- Amostra de leads ----
 (async function(){

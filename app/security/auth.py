@@ -94,3 +94,19 @@ def require_user(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Não autenticado"
         )
     return user
+
+
+def require_role(*roles: str):
+    """Dependency que exige um dos papéis dados (Seção 16). admin sempre passa."""
+    allowed = set(roles) | {"admin"}
+
+    def _dep(request: Request, session: Session = Depends(get_session)) -> User:
+        user = require_user(request, session)
+        if user.role not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Seu perfil não tem permissão para esta ação.",
+            )
+        return user
+
+    return _dep
