@@ -13,7 +13,7 @@ import re
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.models import Contact
+from app.models import Contact, Establishment
 from app.models.enums import ContactKind
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -60,13 +60,25 @@ def validate_email_contacts(session: Session, limit: int = 2000) -> int:
 
 
 def detect_shared_contacts(session: Session, min_companies: int = 5) -> int:
-    """Marca contatos (e-mail/telefone) usados por >= N empresas distintas."""
+    """Marca contatos usados por >= N EMPRESAS distintas (raiz do CNPJ).
+
+    Conta empresas (company_id), não estabelecimentos: filiais da mesma empresa
+    que repetem um telefone/e-mail não contam como compartilhamento. Recomputa
+    do zero a cada execução (idempotente).
+    """
     vals = list(session.scalars(
         select(Contact.value_normalized)
+        .join(Establishment, Establishment.id == Contact.establishment_id)
         .where(Contact.kind.in_([ContactKind.email, ContactKind.telefone]))
         .group_by(Contact.value_normalized)
-        .having(func.count(func.distinct(Contact.establishment_id)) >= min_companies)
+        .having(func.count(func.distinct(Establishment.company_id)) >= min_companies)
     ))
+    # Recomputa: limpa marcações antigas e remarca só o conjunto atual.
+    session.execute(
+        update(Contact)
+        .where(Contact.shared_across_companies.is_(True))
+        .values(shared_across_companies=False)
+    )
     total = 0
     for i in range(0, len(vals), 1000):
         chunk = vals[i:i + 1000]
