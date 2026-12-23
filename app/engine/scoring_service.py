@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.engine.commercial_score import CommercialInput, score_commercial
 from app.engine.confidence_score import ConfidenceInput, score_contact
 from app.models import Contact, Establishment, Opportunity, Score
-from app.models.enums import ChannelCategory, Product
+from app.models.enums import ChannelCategory, ContactKind, Product
 
 
 def _best_contact_confidence(session: Session, est: Establishment) -> dict:
